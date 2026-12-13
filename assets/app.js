@@ -22,6 +22,11 @@
   const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // downloads are reassembled in memory
   const BIG_EXT = '.fhbig';
   const PARTS_ROOT = 'chunks/';
+  // The website can hold the connection details locked with a password (AES-GCM, key from PBKDF2),
+  // so a new device only needs the password, or a link that carries it after "#unlock=".
+  const LOCK_FILE = 'hub-config.json';
+  const LOCK_ITERATIONS = 600_000;
+  const MIN_PASSWORD = 10;
   const CFG_KEY = 'filehub.config';
   const UPLOAD_CONCURRENCY = 3;
   const COMMIT_BATCH = 300; // files per commit, keeps tree requests a sane size
@@ -188,6 +193,64 @@
     end.setUint32(12, centralSize, true);
     end.setUint32(16, offset, true);
     return new Blob([...chunks, ...central, end.buffer], { type: 'application/zip' });
+  }
+
+  // ------------------------------------------------- password lock (crypto)
+
+  const toB64 = (buf) => { let s = ''; for (const b of new Uint8Array(buf)) s += String.fromCharCode(b); return btoa(s); };
+  const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+  async function deriveKey(password, salt, iterations) {
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+
+  async function lockConfig(cfg, password) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(password, salt, LOCK_ITERATIONS);
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(cfg)));
+    return { fileHub: 1, kdf: 'PBKDF2-SHA256', cipher: 'AES-256-GCM', iterations: LOCK_ITERATIONS, salt: toB64(salt), iv: toB64(iv), data: toB64(data) };
+  }
+
+  async function unlockConfig(locked, password) {
+    const key = await deriveKey(password, fromB64(locked.salt), locked.iterations);
+    let plain;
+    try {
+      plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(locked.iv) }, key, fromB64(locked.data));
+    } catch {
+      throw new Error('Wrong password.');
+    }
+    return JSON.parse(new TextDecoder().decode(plain));
+  }
+
+  /** The locked connection published with the website, or null if there is none. */
+  async function fetchLocked() {
+    try {
+      const res = await fetch(LOCK_FILE, { cache: 'no-store' });
+      if (!res.ok) return null;
+      const j = await res.json();
+      return j && j.fileHub === 1 && j.data ? j : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** "owner/repo" of the GitHub Pages site we are running on, when that can be worked out. */
+  function siteRepo() {
+    const m = /^([^.]+)\.github\.io$/i.exec(location.hostname);
+    if (!m) return '';
+    const first = location.pathname.split('/').filter(Boolean)[0];
+    return `${m[1]}/${first && !first.includes('.') ? first : `${m[1]}.github.io`}`;
+  }
+
+  /** Password carried by a link like ".../#unlock=secret"; removed from the address bar once read. */
+  function takeUnlockFromHash() {
+    const m = /^#unlock=(.+)$/.exec(location.hash);
+    if (!m) return null;
+    history.replaceState(null, '', `${location.pathname}${location.search}#/`);
+    try { return decodeURIComponent(m[1]); } catch { return m[1]; }
   }
 
   // ------------------------------------------------------- config storage
@@ -466,6 +529,10 @@
     askDialog: $('#askDialog'), askForm: $('#askForm'), askTitle: $('#askTitle'), askMessage: $('#askMessage'),
     askInput: $('#askInput'), askOk: $('#askOk'),
     dropOverlay: $('#dropOverlay'), dropTarget: $('#dropTarget'), toast: $('#toast'),
+    unlockView: $('#unlockView'), unlockForm: $('#unlockForm'), unlockPassword: $('#unlockPassword'),
+    unlockRemember: $('#unlockRemember'), unlockError: $('#unlockError'), unlockBtn: $('#unlockBtn'),
+    lockInput: $('#lockInput'), lockLabel: $('#lockLabel'), lockFields: $('#lockFields'),
+    lockPassword: $('#lockPassword'), lockPassword2: $('#lockPassword2'), siteRepoInput: $('#siteRepoInput'),
   };
 
   let toastTimer;
@@ -670,6 +737,7 @@
   }
 
   function readHash() {
+    if (location.hash.startsWith('#unlock=')) return;
     let p = location.hash.replace(/^#\/?/, '');
     try { p = p.split('/').map(decodeURIComponent).join('/'); } catch { p = ''; }
     p = p.split('/').filter(Boolean).join('/');
@@ -1196,6 +1264,14 @@
 
   // ------------------------------------------------------- connect / setup
 
+  let lockedConfig = null; // the website's password-locked connection, if it has one
+
+  function showView(name) {
+    ui.setupView.hidden = name !== 'setup';
+    ui.unlockView.hidden = name !== 'unlock';
+    ui.hubView.hidden = name !== 'hub';
+  }
+
   function showSetup({ editing = false } = {}) {
     const saved = config.load();
     ui.setupTitle.textContent = editing ? 'Storage settings' : 'Connect your storage';
@@ -1205,26 +1281,99 @@
     ui.tokenInput.value = '';
     ui.tokenInput.required = !saved;
     ui.tokenHint.textContent = saved ? 'Leave empty to keep the saved token.' : '';
+    ui.lockInput.checked = !lockedConfig;
+    ui.lockLabel.textContent = lockedConfig
+      ? 'Change the password other devices use to sign in'
+      : 'Let my other devices sign in with just a password';
+    ui.lockPassword.value = '';
+    ui.lockPassword2.value = '';
+    ui.siteRepoInput.value = ui.siteRepoInput.value || siteRepo();
+    ui.lockFields.hidden = !ui.lockInput.checked;
     ui.cancelSetupBtn.hidden = !editing;
     ui.howto.open = !saved;
     ui.setupError.hidden = true;
-    ui.setupView.hidden = false;
-    ui.hubView.hidden = true;
+    showView('setup');
     ui.topActions.hidden = !editing;
   }
+  ui.lockInput.addEventListener('change', () => { ui.lockFields.hidden = !ui.lockInput.checked; });
 
-  async function connect(cfg, { remember, fromSetup = false } = {}) {
+  function showUnlock(message) {
+    ui.unlockPassword.value = '';
+    ui.unlockError.textContent = message || '';
+    ui.unlockError.hidden = !message;
+    ui.topActions.hidden = true;
+    showView('unlock');
+    ui.unlockPassword.focus();
+  }
+
+  async function connect(cfg, { remember, save: persist = false } = {}) {
     const storage = new GitHubStorage(cfg);
     await storage.connect();
     state.storage = storage;
-    if (fromSetup) config.save({ token: storage.token, repo: storage.repo, branch: cfg.branch || '' }, remember);
+    if (persist) config.save({ token: storage.token, repo: storage.repo, branch: cfg.branch || '' }, remember);
     ui.repoLabel.textContent = `${storage.repo}${storage.branch !== storage.defaultBranch ? ` @ ${storage.branch}` : ''}`;
     ui.publicWarning.hidden = storage.isPrivate !== false;
-    ui.setupView.hidden = true;
-    ui.hubView.hidden = false;
+    showView('hub');
     ui.topActions.hidden = false;
     readHash();
     await refresh();
+  }
+
+  async function unlockWith(password, remember) {
+    const cfg = await unlockConfig(lockedConfig, password);
+    try {
+      await connect(cfg, { remember, save: true });
+    } catch (e) {
+      if (e.status === 401) {
+        throw new Error('The password is right, but GitHub no longer accepts the saved token (it may have expired). '
+          + 'Choose "Set up with a token instead" and enter a new token.');
+      }
+      throw e;
+    }
+  }
+
+  /** Publishes the locked connection next to the website so every device can unlock it. */
+  async function publishLock(token, repoFull, locked) {
+    const parts = repoFull.trim().split('/').filter(Boolean);
+    if (parts.length !== 2) throw new Error('Website repository must look like owner/name.');
+    const url = `${API}/repos/${parts.map(encodeURIComponent).join('/')}/contents/${LOCK_FILE}`;
+    const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+    const current = await fetch(url, { headers, cache: 'no-store' });
+    const sha = current.ok ? (await current.json()).sha : undefined;
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'Update File Hub password lock',
+        content: btoa(`${JSON.stringify(locked, null, 2)}\n`),
+        ...(sha ? { sha } : {}),
+      }),
+    });
+    if (!res.ok) throw new ApiError(friendlyError(res.status), res.status);
+  }
+
+  async function setUpLock(cfg, password, repoFull) {
+    const locked = await lockConfig(cfg, password);
+    try {
+      await publishLock(cfg.token, repoFull, locked);
+      lockedConfig = locked;
+      await ask({
+        title: 'Password saved',
+        message: 'In about a minute, any device that opens this website can sign in with the password alone, '
+          + `or with this link (keep it private):\n${location.origin}${location.pathname}#unlock=${encodeURIComponent(password)}`,
+        okText: 'OK',
+      });
+    } catch {
+      // The token can't write to the website's repository: hand the file over for a manual upload.
+      const ok = await ask({
+        title: 'One more step',
+        message: `This token can't save files to ${repoFull}, so download the password file and add it yourself:\n`
+          + `1. Download "${LOCK_FILE}".\n2. On GitHub open ${repoFull} → Add file → Upload files.\n`
+          + '3. Drop the file in and press Commit changes.',
+        okText: `Download ${LOCK_FILE}`,
+      });
+      if (ok) saveBlob(new Blob([`${JSON.stringify(locked, null, 2)}\n`], { type: 'application/json' }), LOCK_FILE);
+    }
   }
 
   ui.setupForm.addEventListener('submit', async (e) => {
@@ -1235,52 +1384,106 @@
       token: ui.tokenInput.value.trim() || saved?.token || '',
       branch: ui.branchInput.value.trim(),
     };
+    const wantsLock = ui.lockInput.checked;
+    const showError = (msg) => { ui.setupError.textContent = msg; ui.setupError.hidden = false; };
+    if (wantsLock) {
+      if (ui.lockPassword.value.length < MIN_PASSWORD) return showError(`The password needs at least ${MIN_PASSWORD} characters.`);
+      if (ui.lockPassword.value !== ui.lockPassword2.value) return showError('The two passwords are not the same.');
+      if (!ui.siteRepoInput.value.trim()) return showError('Enter the website repository, e.g. your-name/file_hub.');
+    }
     ui.connectBtn.disabled = true;
     ui.connectBtn.textContent = 'Connecting…';
     ui.setupError.hidden = true;
     try {
-      await connect(cfg, { remember: ui.rememberInput.checked, fromSetup: true });
-      toast('Connected');
+      await connect(cfg, { remember: ui.rememberInput.checked, save: true });
+      const live = state.storage;
+      if (wantsLock) {
+        await setUpLock({ repo: live.repo, token: live.token, branch: cfg.branch }, ui.lockPassword.value, ui.siteRepoInput.value);
+      } else {
+        toast('Connected');
+      }
     } catch (err) {
-      ui.setupError.textContent = err.message;
-      ui.setupError.hidden = false;
+      showError(err.message);
     } finally {
       ui.connectBtn.disabled = false;
       ui.connectBtn.textContent = 'Connect';
+      ui.lockPassword.value = '';
+      ui.lockPassword2.value = '';
     }
   });
 
-  ui.cancelSetupBtn.addEventListener('click', () => {
-    ui.setupView.hidden = true;
-    ui.hubView.hidden = false;
+  ui.unlockForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    ui.unlockBtn.disabled = true;
+    ui.unlockBtn.textContent = 'Unlocking…';
+    ui.unlockError.hidden = true;
+    try {
+      await unlockWith(ui.unlockPassword.value, ui.unlockRemember.checked);
+      toast('Signed in');
+    } catch (err) {
+      showView('unlock');
+      ui.unlockError.textContent = err.message;
+      ui.unlockError.hidden = false;
+    } finally {
+      ui.unlockBtn.disabled = false;
+      ui.unlockBtn.textContent = 'Unlock';
+    }
   });
+  $('#unlockManualBtn').addEventListener('click', () => showSetup());
+
+  ui.cancelSetupBtn.addEventListener('click', () => { showView('hub'); });
   $('#settingsBtn').addEventListener('click', () => showSetup({ editing: true }));
   $('#signOutBtn').addEventListener('click', async () => {
     const ok = await ask({
       title: 'Sign out?',
-      message: 'This removes the token from this browser. Your files stay safe on GitHub.',
+      message: lockedConfig
+        ? 'This device will need the File Hub password (or your sign-in link) again. Your files stay safe on GitHub.'
+        : 'This removes the token from this browser. Your files stay safe on GitHub.',
       okText: 'Sign out',
     });
     if (!ok) return;
     config.clear();
     state.storage = null;
     state.files = [];
-    showSetup();
+    if (lockedConfig) showUnlock();
+    else showSetup();
   });
 
   // ------------------------------------------------------------------ start
 
   (async function start() {
+    const linkPassword = takeUnlockFromHash();
     const saved = config.load();
-    if (!saved) { showSetup(); return; }
-    ui.hubView.hidden = false;
+    showView('hub');
     ui.loadingState.hidden = false;
-    try {
-      await connect(saved);
-    } catch (e) {
-      showSetup({ editing: false });
-      ui.setupError.textContent = `Could not connect: ${e.message}`;
-      ui.setupError.hidden = false;
+    lockedConfig = await fetchLocked();
+
+    if (saved && !linkPassword) {
+      try {
+        await connect(saved);
+        return;
+      } catch (e) {
+        if (!lockedConfig) {
+          showSetup();
+          ui.setupError.textContent = `Could not connect: ${e.message}`;
+          ui.setupError.hidden = false;
+          return;
+        }
+        // Fall through: the website's locked connection may hold a newer token.
+      }
     }
+
+    if (!lockedConfig) { showSetup(); return; }
+    if (linkPassword) {
+      try {
+        await unlockWith(linkPassword, true);
+        toast('Signed in. This device will stay signed in.');
+        return;
+      } catch (e) {
+        showUnlock(e.message === 'Wrong password.' ? 'That sign-in link has an old or wrong password.' : e.message);
+        return;
+      }
+    }
+    showUnlock(saved ? 'Please sign in again.' : '');
   })();
 })();

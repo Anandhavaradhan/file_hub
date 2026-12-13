@@ -1,0 +1,9 @@
+{
+  "fileHub": 1,
+  "kdf": "PBKDF2-SHA256",
+  "cipher": "AES-256-GCM",
+  "iterations": 600000,
+  "salt": "wakaMAyIqGGegehjcSiuwA==",
+  "iv": "TmMt8D/6T0jWQbtI",
+  "data": "f5gMqNLYhR/Lv+oR60A4J8kBfpSZowQQlnBEcScNGTlmkGI0k1jD5Y7X6FFLDcW8Yjp0RQOKK9uMr4wnjeuBV0x6FHHMUX6ZiJqNK158vceITWBND0EwvEhZ8bqmBT4p5AgY8u663gAf5RTWHDLey1mZNHB02mrlRgAyR34UXSqG8Smf7C/WVDNUPXbOzQgJ88S4P1yTRvKAf7CTuzLIKX9//2SA6e4="
+}

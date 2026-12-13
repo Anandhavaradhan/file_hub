@@ -211,3 +211,5 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
   .setup { padding: 18px; margin-top: 8px; }
 }
 .path-wrap { min-width: 0; display: block; }
+fieldset.lockbox { border: 1px solid var(--border); border-radius: 8px; padding: 4px 14px; margin: 14px 0; }
+fieldset.lockbox p { margin: 6px 0 0; }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!-- The page only ever talks to the GitHub API; nothing else is loaded or contacted. -->
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; connect-src https://api.github.com; img-src 'self' blob: data:; media-src 'self' blob:; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+        content="default-src 'self'; connect-src 'self' https://api.github.com; img-src 'self' blob: data:; media-src 'self' blob:; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex">
   <meta name="theme-color" content="#2f6feb">
@@ -30,6 +30,28 @@
   </header>
 
   <main>
+    <!-- Unlock with the File Hub password (no token needed) -->
+    <section id="unlockView" class="card setup" hidden>
+      <h1>Unlock File Hub</h1>
+      <p class="muted">Enter your File Hub password. You only need to do this once on each device; after that it stays signed in.</p>
+      <form id="unlockForm" autocomplete="on">
+        <input type="text" name="username" value="File Hub" autocomplete="username" hidden>
+        <label>
+          Password
+          <input id="unlockPassword" type="password" autocomplete="current-password" required>
+        </label>
+        <label class="check">
+          <input id="unlockRemember" type="checkbox" checked>
+          Keep this device signed in <small class="muted">(untick on shared or public computers)</small>
+        </label>
+        <p class="error" id="unlockError" role="alert" hidden></p>
+        <div class="row">
+          <button class="btn primary" type="submit" id="unlockBtn">Unlock</button>
+          <button class="btn ghost" type="button" id="unlockManualBtn">Set up with a token instead</button>
+        </div>
+      </form>
+    </section>
+
     <!-- Connect / settings -->
     <section id="setupView" class="card setup" hidden>
       <h1 id="setupTitle">Connect your storage</h1>
@@ -55,6 +77,30 @@
             <input id="branchInput" name="branch" placeholder="main" spellcheck="false" autocapitalize="off">
           </label>
         </details>
+        <fieldset class="lockbox">
+          <label class="check">
+            <input id="lockInput" type="checkbox">
+            <span id="lockLabel">Let my other devices sign in with just a password</span>
+          </label>
+          <div id="lockFields" hidden>
+            <p class="muted small">
+              Your token is locked with this password and saved on this website, so any device can sign in
+              with the password alone. Use a password you don't use anywhere else.
+            </p>
+            <label>
+              Password <small class="muted">(at least 10 characters)</small>
+              <input id="lockPassword" type="password" autocomplete="new-password">
+            </label>
+            <label>
+              Repeat password
+              <input id="lockPassword2" type="password" autocomplete="new-password">
+            </label>
+            <label>
+              Website repository <small class="muted">(where this site is hosted)</small>
+              <input id="siteRepoInput" placeholder="your-name/file_hub" spellcheck="false" autocapitalize="off">
+            </label>
+          </div>
+        </fieldset>
         <label class="check">
           <input id="rememberInput" type="checkbox" checked>
           Remember me on this device <small class="muted">(untick on shared or public computers)</small>

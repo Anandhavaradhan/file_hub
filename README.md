@@ -43,6 +43,15 @@ everything · multi-select · works on phones (and can be added to the home scre
 * **Permissions → Repository permissions → Contents → Read and write**
 * Choose an expiry and **Generate token**. Copy it.
 
+### Signing in on other devices (no token needed)
+`hub-config.json` in this repository holds your connection details **locked with your File Hub password**
+(AES-256-GCM, key derived with PBKDF2-SHA256, 600,000 rounds). The token is never stored readable here.
+* Open the site on a new device and type the password once. It then stays signed in on that device.
+* Or open your private sign-in link (`…/file_hub/#unlock=<password>`): it signs the device in with no typing.
+  Treat that link like the password itself.
+* To change the password or switch to a new token, use **Settings** on a signed-in device and tick
+  *Change the password other devices use*.
+
 ### 4. Connect
 Open the site, enter `<your-username>/my-files` and the token, press **Connect**.
 Do this once on each device you use. On a shared or public computer, untick *Remember me*
