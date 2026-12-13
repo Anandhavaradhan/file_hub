@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <!-- The page only ever talks to the GitHub API; nothing else is loaded or contacted. -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; connect-src https://api.github.com; img-src 'self' blob: data:; media-src 'self' blob:; frame-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#2f6feb">
+  <title>File Hub</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon.svg">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">
+      <img src="assets/icon.svg" alt="" width="28" height="28">
+      <span>File Hub</span>
+    </a>
+    <div class="top-actions" id="topActions" hidden>
+      <span class="repo-label" id="repoLabel"></span>
+      <button type="button" class="btn ghost" id="settingsBtn">Settings</button>
+      <button type="button" class="btn ghost" id="signOutBtn">Sign out</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Connect / settings -->
+    <section id="setupView" class="card setup" hidden>
+      <h1 id="setupTitle">Connect your storage</h1>
+      <p class="muted">
+        Your files are stored in a <strong>private GitHub repository</strong> that only you can read.
+        This page talks to GitHub directly from your browser; there is no other server.
+      </p>
+
+      <form id="setupForm" autocomplete="off">
+        <label>
+          Storage repository
+          <input id="repoInput" name="repo" placeholder="your-name/my-files" required spellcheck="false" autocapitalize="off">
+        </label>
+        <label>
+          Access token
+          <input id="tokenInput" name="token" type="password" placeholder="github_pat_…" spellcheck="false" autocapitalize="off">
+          <small class="muted" id="tokenHint"></small>
+        </label>
+        <details>
+          <summary>Advanced</summary>
+          <label>
+            Branch <small class="muted">(blank = the repository's default branch)</small>
+            <input id="branchInput" name="branch" placeholder="main" spellcheck="false" autocapitalize="off">
+          </label>
+        </details>
+        <label class="check">
+          <input id="rememberInput" type="checkbox" checked>
+          Remember me on this device <small class="muted">(untick on shared or public computers)</small>
+        </label>
+        <p class="error" id="setupError" role="alert" hidden></p>
+        <div class="row">
+          <button class="btn primary" type="submit" id="connectBtn">Connect</button>
+          <button class="btn" type="button" id="cancelSetupBtn" hidden>Cancel</button>
+        </div>
+      </form>
+
+      <details class="howto" id="howto">
+        <summary>First time? Set it up in 2 minutes</summary>
+        <ol>
+          <li>
+            Create a <strong>private</strong> repository to hold your files:
+            <a href="https://github.com/new" target="_blank" rel="noopener">github.com/new</a>.
+            Name it e.g. <code>my-files</code>, choose <em>Private</em>, tick <em>Add a README file</em>.
+          </li>
+          <li>
+            Create a fine-grained access token:
+            <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens/new</a>
+            <ul>
+              <li><em>Repository access</em> → <em>Only select repositories</em> → pick <code>my-files</code>.</li>
+              <li><em>Permissions</em> → <em>Repository permissions</em> → <em>Contents</em> → <strong>Read and write</strong>.</li>
+              <li>Pick an expiry you are comfortable with, then <em>Generate token</em> and copy it.</li>
+            </ul>
+          </li>
+          <li>Enter <code>your-name/my-files</code> and the token above, then press <em>Connect</em>.</li>
+        </ol>
+        <p class="muted">
+          The token can only touch that one repository. It is saved only in this browser and sent only to
+          <code>api.github.com</code>. If a device is lost, delete the token on GitHub and make a new one.
+        </p>
+      </details>
+    </section>
+
+    <!-- File browser -->
+    <section id="hubView" hidden>
+      <div class="banner danger" id="publicWarning" hidden>
+        ⚠️ This storage repository is <strong>public</strong>: anyone on the internet can see these files.
+        Make it private in the repository's settings on GitHub.
+      </div>
+
+      <div class="toolbar">
+        <nav class="crumbs" id="crumbs" aria-label="Folder path"></nav>
+        <div class="tools">
+          <input type="search" id="searchInput" placeholder="Search all files" aria-label="Search all files">
+          <button type="button" class="btn primary" id="uploadFilesBtn">Upload files</button>
+          <button type="button" class="btn" id="uploadFolderBtn">Upload folder</button>
+          <button type="button" class="btn" id="newFolderBtn">New folder</button>
+          <button type="button" class="btn icon" id="refreshBtn" title="Refresh" aria-label="Refresh">⟳</button>
+        </div>
+      </div>
+
+      <div class="bulkbar" id="bulkBar" hidden>
+        <span id="bulkCount"></span>
+        <button type="button" class="btn" id="bulkDownloadBtn">Download (.zip)</button>
+        <button type="button" class="btn" id="bulkMoveBtn">Move</button>
+        <button type="button" class="btn danger" id="bulkDeleteBtn">Delete</button>
+        <button type="button" class="btn ghost" id="bulkClearBtn">Clear</button>
+      </div>
+
+      <div class="card list-card">
+        <table class="files" id="fileTable">
+          <thead>
+            <tr>
+              <th class="c-check"><input type="checkbox" id="selectAll" aria-label="Select all"></th>
+              <th class="c-name">Name</th>
+              <th class="c-size">Size</th>
+              <th class="c-actions"><span class="sr-only">Actions</span></th>
+            </tr>
+          </thead>
+          <tbody id="fileBody"></tbody>
+        </table>
+        <div class="empty" id="emptyState" hidden>
+          <div class="empty-icon">📂</div>
+          <p><strong>This folder is empty.</strong></p>
+          <p class="muted">Drag files or folders here, or use <em>Upload files</em>.</p>
+        </div>
+        <div class="loading" id="loadingState" hidden>Loading…</div>
+      </div>
+
+      <p class="footnote muted" id="usage"></p>
+
+      <input type="file" id="fileInput" multiple hidden>
+      <input type="file" id="folderInput" webkitdirectory multiple hidden>
+    </section>
+  </main>
+
+  <!-- Upload / download progress -->
+  <aside class="progress-panel card" id="progressPanel" hidden aria-live="polite">
+    <div class="progress-head">
+      <strong id="progressTitle"></strong>
+      <button type="button" class="btn ghost icon" id="progressClose" aria-label="Close" hidden>✕</button>
+    </div>
+    <div class="bar"><div class="bar-fill" id="progressFill"></div></div>
+    <div class="muted small" id="progressText"></div>
+    <ul class="small error-list" id="progressErrors"></ul>
+  </aside>
+
+  <!-- Preview -->
+  <dialog id="previewDialog" class="preview">
+    <div class="preview-head">
+      <strong id="previewName"></strong>
+      <div class="row">
+        <button type="button" class="btn" id="previewOpenBtn">Open in new tab</button>
+        <button type="button" class="btn primary" id="previewDownloadBtn">Download</button>
+        <button type="button" class="btn ghost icon" id="previewClose" aria-label="Close">✕</button>
+      </div>
+    </div>
+    <div class="preview-body" id="previewBody"></div>
+  </dialog>
+
+  <!-- Text prompt / confirm -->
+  <dialog id="askDialog" class="ask">
+    <form method="dialog" id="askForm">
+      <h2 id="askTitle"></h2>
+      <p class="muted" id="askMessage"></p>
+      <input id="askInput" spellcheck="false" autocapitalize="off">
+      <div class="row end">
+        <button class="btn" value="cancel" type="submit" formnovalidate>Cancel</button>
+        <button class="btn primary" value="ok" type="submit" id="askOk">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="drop-overlay" id="dropOverlay" hidden>
+    <div>Drop files or folders to upload into <strong id="dropTarget"></strong></div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <noscript><p class="card setup">File Hub needs JavaScript turned on.</p></noscript>
+</body>
+</html>
