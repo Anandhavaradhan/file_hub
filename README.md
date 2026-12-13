@@ -4,7 +4,7 @@ A personal "drop box" website you can open from anywhere: upload files or whole 
 any computer or phone, then pick them up at home. It is a static site hosted on **GitHub Pages**
 and stores the files in a **separate private GitHub repository**. There is no server and nothing to pay for.
 
-**Features:** upload files or folders (button or drag-and-drop) · folders · preview images, video, audio, PDF
+**Features:** upload files (up to 2 GB each) or folders (button or drag-and-drop) · folders · preview images, video, audio, PDF
 and text · download single files or whole folders as `.zip` · rename/move · delete · search across
 everything · multi-select · works on phones (and can be added to the home screen) · light/dark mode.
 
@@ -19,6 +19,8 @@ everything · multi-select · works on phones (and can be added to the home scre
 * This repository holds only the app (HTML/CSS/JS). It contains none of your files, so it can be public.
 * Your files go into a **private** repository under `files/`. Every upload, move or delete is a git commit,
   so you get version history and "undelete" for free.
+* GitHub refuses single files over 100 MB, so File Hub splits anything over 24 MB into 24 MB pieces
+  (stored in a hidden `chunks/` folder) and joins them back together when you download. You never see the pieces.
 * The page asks for a **fine-grained access token** that can only read and write that one private repository.
   The token is kept in your browser (`localStorage`, or `sessionStorage` if you untick
   *Remember me*), and is sent only to `api.github.com`. A strict Content-Security-Policy stops the page
@@ -53,7 +55,7 @@ and press **Sign out** when you are done.
 
 | Option | Free space | Max file | Works from a static GitHub Pages site? | Notes |
 |---|---|---|---|---|
-| **Private GitHub repo** (used here) | ~1–5 GB recommended per repo (soft limit), unlimited private repos | **100 MB** | ✅ Yes, directly | No extra account, version history included. Deleted files still count toward size (history). |
+| **Private GitHub repo** (used here) | ~1–5 GB recommended per repo (soft limit), unlimited private repos | **2 GB** in File Hub (GitHub's own limit is 100 MB; File Hub splits bigger files) | ✅ Yes, directly | No extra account, version history included. Deleted files still count toward size (history). |
 | Google Drive | 15 GB (shared with Gmail/Photos) | 5 TB | ✅ Yes, with Google sign-in (OAuth) | Best "next step" for big files. Needs a Google Cloud OAuth client ID set up once. |
 | Cloudflare R2 | 10 GB, no download fees | 5 TB (multipart) | ⚠️ Needs a small Cloudflare Worker to sign uploads | Great for big media. Card required to sign up. |
 | Supabase Storage | 1 GB | 50 MB | ✅ Yes, JS SDK + login | Also gives a database and auth. Free projects pause after a week of inactivity. |
@@ -72,7 +74,8 @@ add Google Drive as a second backend: the app keeps all storage calls in one cla
 (`GitHubStorage` in `assets/app.js`) so another provider can sit alongside it.
 
 ## Limits to know
-* Single files over **100 MB** are rejected by GitHub (the app tells you before uploading).
+* Files can be up to **2 GB** each. Files over 24 MB are stored in pieces, so open them through File Hub
+  rather than from the GitHub website.
 * Keep the storage repo under a few GB. Because of history, deleting files does not shrink it.
   When it gets big, start a second storage repo (e.g. `my-files-2`) and switch in **Settings**.
 * GitHub allows 5,000 API calls per hour. Each uploaded file is one call. Very large folder

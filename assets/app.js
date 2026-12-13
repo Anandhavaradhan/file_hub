@@ -6,6 +6,7 @@
  *
  * Storage layout in the repository:   files/<your folders and files>
  * Empty folders are kept alive with a hidden ".keep" file (git cannot store empty folders).
+ * Files over 24 MB are split: files/<path>.fhbig (marker) + chunks/<marker sha>/00001, 00002, …
  * Writes use the Git Data API (blobs -> tree -> commit -> move branch), so a whole
  * folder upload, delete or move lands as a single commit.
  */
@@ -15,7 +16,12 @@
   const API = 'https://api.github.com';
   const ROOT = 'files/';
   const KEEP = '.keep';
-  const MAX_FILE_BYTES = 100 * 1024 * 1024; // GitHub's hard per-file limit
+  // GitHub refuses single git objects over 100 MB, so bigger files are stored as 24 MB pieces
+  // under chunks/<marker sha>/ plus a small marker file "<name>.fhbig" where the file appears.
+  const CHUNK_BYTES = 24 * 1024 * 1024;
+  const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // downloads are reassembled in memory
+  const BIG_EXT = '.fhbig';
+  const PARTS_ROOT = 'chunks/';
   const CFG_KEY = 'filehub.config';
   const UPLOAD_CONCURRENCY = 3;
   const COMMIT_BATCH = 300; // files per commit, keeps tree requests a sane size
@@ -324,9 +330,26 @@
       const commit = await this.request('GET', `/git/commits/${head}`);
       const tree = await this.request('GET', `/git/trees/${commit.tree.sha}?recursive=1`);
       this.truncated = !!tree.truncated;
-      return tree.tree
-        .filter((t) => t.type === 'blob' && t.path.startsWith(ROOT))
-        .map((t) => ({ path: t.path.slice(ROOT.length), sha: t.sha, size: t.size }));
+      const parts = new Map(); // marker sha -> [{path, sha, size}]
+      for (const t of tree.tree) {
+        if (t.type !== 'blob' || !t.path.startsWith(PARTS_ROOT)) continue;
+        const rest = t.path.slice(PARTS_ROOT.length);
+        const key = rest.slice(0, rest.indexOf('/'));
+        if (!parts.has(key)) parts.set(key, []);
+        parts.get(key).push({ path: t.path, sha: t.sha, size: t.size });
+      }
+      const files = [];
+      for (const t of tree.tree) {
+        if (t.type !== 'blob' || !t.path.startsWith(ROOT)) continue;
+        const path = t.path.slice(ROOT.length);
+        if (path.endsWith(BIG_EXT)) {
+          const ps = (parts.get(t.sha) || []).sort((a, b) => (a.path < b.path ? -1 : 1));
+          files.push({ path: path.slice(0, -BIG_EXT.length), sha: t.sha, size: ps.reduce((n, p) => n + p.size, 0), big: true, parts: ps });
+        } else {
+          files.push({ path, sha: t.sha, size: t.size });
+        }
+      }
+      return files;
     }
 
     async refreshSize() {
@@ -367,7 +390,8 @@
     }
 
     /**
-     * Applies changes in one commit. changes: [{path, sha}] where sha null deletes the path.
+     * Applies changes in one commit. changes: [{path, sha}] with full repository paths;
+     * sha null deletes the path.
      * Retries if someone else (another device) moved the branch in the meantime.
      */
     async commit(changes, message) {
@@ -376,7 +400,7 @@
         const parentCommit = await this.request('GET', `/git/commits/${parent}`);
         const tree = await this.request('POST', '/git/trees', {
           base_tree: parentCommit.tree.sha,
-          tree: changes.map((c) => ({ path: ROOT + c.path, mode: '100644', type: 'blob', sha: c.sha })),
+          tree: changes.map((c) => ({ path: c.path, mode: '100644', type: 'blob', sha: c.sha })),
         });
         const commit = await this.request('POST', '/git/commits', { message, tree: tree.sha, parents: [parent] });
         try {
@@ -394,6 +418,24 @@
     async download(sha) {
       const res = await this.request('GET', `/git/blobs/${sha}`, null, { accept: 'application/vnd.github.raw+json', raw: true });
       return res.blob();
+    }
+
+    /** Downloads a listed file, reassembling it from its pieces if it was stored in parts. */
+    async downloadEntry(f, onProgress) {
+      if (!f.big) { const b = await this.download(f.sha); onProgress?.(1); return b; }
+      let manifest;
+      try { manifest = JSON.parse(await (await this.download(f.sha)).text()); } catch { manifest = null; }
+      if (!manifest || manifest.parts !== f.parts.length || manifest.size !== f.size) {
+        throw new Error('Some pieces of this file are missing from storage, so it cannot be rebuilt.');
+      }
+      const pieces = [];
+      let got = 0;
+      for (const p of f.parts) {
+        pieces.push(await this.download(p.sha));
+        got += p.size;
+        onProgress?.(got / (f.size || 1));
+      }
+      return new Blob(pieces);
     }
   }
 
@@ -659,14 +701,55 @@
     state.storage.refreshSize().then(renderUsage);
   }
 
+  /*
+   * The UI works with "logical" changes: [{path, sha, size, big?, parts?}] where path is what you see
+   * (relative to files/) and sha null means delete. These helpers turn them into repository changes,
+   * taking care of big-file markers and their pieces.
+   */
+  function simulate(before, changes) {
+    const after = new Map(before);
+    for (const c of changes) {
+      if (c.sha == null) { after.delete(c.path); continue; }
+      const entry = { path: c.path, sha: c.sha, size: c.size ?? before.get(c.path)?.size ?? 0 };
+      if (c.big) { entry.big = true; entry.parts = c.parts; }
+      after.set(c.path, entry);
+    }
+    return after;
+  }
+
+  function repoChangesFor(changes) {
+    const before = new Map(state.files.map((f) => [f.path, f]));
+    const after = simulate(before, changes);
+    const stillUsed = new Set([...after.values()].filter((f) => f.big).map((f) => f.sha));
+    const out = new Map(); // repository path -> sha | null (later entries win)
+    const drop = (f) => {
+      if (f.big) {
+        out.set(ROOT + f.path + BIG_EXT, null);
+        if (!stillUsed.has(f.sha)) for (const p of f.parts) out.set(p.path, null);
+      } else {
+        out.set(ROOT + f.path, null);
+      }
+    };
+    for (const c of changes) {
+      const old = before.get(c.path);
+      const now = after.get(c.path);
+      const same = old && now && old.sha === now.sha && !!old.big === !!now.big;
+      if (old && !same) drop(old);
+      if (now && !same) out.set(ROOT + now.path + (now.big ? BIG_EXT : ''), now.sha);
+    }
+    return [...out].map(([path, sha]) => ({ path, sha }));
+  }
+
+  /** Commits logical changes (plus raw repository entries such as new file pieces) and updates the list. */
+  async function save(changes, message, extra = []) {
+    const repoChanges = [...extra, ...repoChangesFor(changes)];
+    if (repoChanges.length) await state.storage.commit(repoChanges, message);
+    applyLocal(changes);
+  }
+
   /** Updates the local list after a successful commit so the UI does not wait for GitHub. */
   function applyLocal(changes) {
-    const map = new Map(state.files.map((f) => [f.path, f]));
-    for (const c of changes) {
-      if (c.sha == null) map.delete(c.path);
-      else map.set(c.path, { path: c.path, sha: c.sha, size: c.size ?? map.get(c.path)?.size ?? 0 });
-    }
-    state.files = [...map.values()];
+    state.files = [...simulate(new Map(state.files.map((f) => [f.path, f])), changes).values()];
   }
 
   async function guarded(fn) {
@@ -689,8 +772,8 @@
       if (tooBig.length) {
         const names = tooBig.slice(0, 5).map((i) => `• ${i.path} (${formatBytes(i.file.size)})`).join('\n');
         const ok = await ask({
-          title: `${tooBig.length} file${tooBig.length > 1 ? 's are' : ' is'} over 100 MB`,
-          message: `GitHub cannot store single files over 100 MB, so these will be skipped:\n${names}${tooBig.length > 5 ? '\n…' : ''}`,
+          title: `${tooBig.length} file${tooBig.length > 1 ? 's are' : ' is'} over 2 GB`,
+          message: `File Hub handles files up to 2 GB each, so these will be skipped:\n${names}${tooBig.length > 5 ? '\n…' : ''}`,
           okText: todo.length ? 'Upload the rest' : 'OK',
         });
         if (!ok || !todo.length) return;
@@ -720,57 +803,105 @@
   }
 
   async function runUpload(todo, dir) {
+    // One job per small file; files over CHUNK_BYTES become one job per 24 MB piece.
+    const jobs = [];
+    for (const item of todo) {
+      const size = item.file.size;
+      if (size <= CHUNK_BYTES) {
+        jobs.push({ item, blob: item.file, size });
+      } else {
+        item.pieces = [];
+        for (let i = 0, off = 0; off < size; i++, off += CHUNK_BYTES) {
+          jobs.push({ item, index: i, blob: item.file.slice(off, off + CHUNK_BYTES), size: Math.min(CHUNK_BYTES, size - off) });
+        }
+      }
+    }
+
     const totalBytes = todo.reduce((n, i) => n + i.file.size, 0) || 1;
     const loaded = new Map();
-    const done = [];
+    const sumLoaded = () => [...loaded.values()].reduce((a, b) => a + b, 0);
     let finished = 0;
     progress.start(`Uploading ${todo.length} file${todo.length > 1 ? 's' : ''}`);
     state.storage.onThrottle = (ms) => progress.update(sumLoaded() / totalBytes, `GitHub asked us to slow down, waiting ${Math.ceil(ms / 1000)} s…`);
-    const sumLoaded = () => [...loaded.values()].reduce((a, b) => a + b, 0);
+    const remaining = new Map(todo.map((i) => [i, jobs.filter((j) => j.item === i).length]));
 
-    const queue = [...todo];
+    const queue = jobs.map((job, id) => ({ ...job, id }));
     const worker = async () => {
       while (queue.length) {
-        const item = queue.shift();
-        try {
-          const sha = await state.storage.createBlob(item.file, (f) => {
-            loaded.set(item.full, f * item.file.size);
-            progress.update(sumLoaded() / totalBytes, `${finished}/${todo.length} · ${item.full}`);
+        const job = queue.shift();
+        const { item } = job;
+        if (!item.error) try {
+          const sha = await state.storage.createBlob(job.blob, (f) => {
+            loaded.set(job.id, f * job.size);
+            const piece = job.index != null ? ` (part ${job.index + 1} of ${Math.ceil(item.file.size / CHUNK_BYTES)})` : '';
+            progress.update(sumLoaded() / totalBytes, `${finished}/${todo.length} · ${item.full}${piece}`);
           });
-          done.push({ path: item.full, sha, size: item.file.size });
+          if (job.index != null) item.pieces[job.index] = { sha, size: job.size };
+          else item.sha = sha;
         } catch (e) {
+          item.error = e;
           progress.error(`${item.full}: ${e.message}`);
         }
-        finished++;
-        loaded.set(item.full, item.file.size);
+        loaded.set(job.id, job.size);
+        remaining.set(item, remaining.get(item) - 1);
+        if (remaining.get(item) === 0) finished++;
         progress.update(sumLoaded() / totalBytes, `${finished}/${todo.length} uploaded`);
       }
     };
     await Promise.all(Array.from({ length: UPLOAD_CONCURRENCY }, worker));
 
-    if (done.length) {
+    // Turn finished uploads into logical changes; big files also need a marker and their pieces.
+    const ready = [];
+    for (const item of todo) {
+      if (item.error) continue;
+      if (!item.pieces) {
+        ready.push({ change: { path: item.full, sha: item.sha, size: item.file.size }, extra: [] });
+        continue;
+      }
+      progress.update(1, `Finishing ${item.full}…`);
+      const id = (crypto.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const marker = JSON.stringify({ fileHub: 1, id, name: baseName(item.full), size: item.file.size, parts: item.pieces.length, partSize: CHUNK_BYTES });
+      const markerSha = await state.storage.createBlob(new Blob([marker]));
+      const parts = item.pieces.map((p, i) => ({ path: `${PARTS_ROOT}${markerSha}/${String(i + 1).padStart(5, '0')}`, sha: p.sha, size: p.size }));
+      ready.push({
+        change: { path: item.full, sha: markerSha, size: item.file.size, big: true, parts },
+        extra: parts.map((p) => ({ path: p.path, sha: p.sha })),
+      });
+    }
+
+    if (ready.length) {
       progress.update(1, 'Saving…');
-      for (let i = 0; i < done.length; i += COMMIT_BATCH) {
-        const batch = done.slice(i, i + COMMIT_BATCH);
-        const label = batch.length === 1 ? `Upload ${batch[0].path}` : `Upload ${batch.length} files to /${dir}`;
-        await state.storage.commit(batch, label);
-        applyLocal(batch);
+      // Keep each commit's tree to a sane number of entries.
+      for (let i = 0; i < ready.length;) {
+        const batch = [];
+        let entries = 0;
+        while (i < ready.length && (batch.length === 0 || entries + 1 + ready[i].extra.length <= COMMIT_BATCH)) {
+          entries += 1 + ready[i].extra.length;
+          batch.push(ready[i++]);
+        }
+        const label = batch.length === 1 ? `Upload ${batch[0].change.path}` : `Upload ${batch.length} files to /${dir}`;
+        await save(batch.map((b) => b.change), label, batch.flatMap((b) => b.extra));
       }
     }
-    const failed = todo.length - done.length;
-    progress.finish(failed ? `Uploaded ${done.length}, ${failed} failed` : `Uploaded ${done.length} file${done.length === 1 ? '' : 's'}`);
+    const failed = todo.length - ready.length;
+    progress.finish(failed ? `Uploaded ${ready.length}, ${failed} failed` : `Uploaded ${ready.length} file${ready.length === 1 ? '' : 's'}`);
     state.storage.refreshSize().then(renderUsage);
   }
 
   // ---- download
 
   async function downloadFile(item) {
-    toast(`Downloading ${item.name}…`);
+    const name = item.name || baseName(item.path);
+    const large = item.size > 20 * 1024 * 1024;
+    if (large) progress.start(`Downloading ${name}`);
+    else toast(`Downloading ${name}…`);
     try {
-      const blob = await state.storage.download(item.sha);
-      saveBlob(new Blob([blob], { type: typeOf(item.name) }), item.name);
+      const blob = await state.storage.downloadEntry(item, (f) => large && progress.update(f, `${formatBytes(f * item.size)} of ${formatBytes(item.size)}`));
+      saveBlob(new Blob([blob], { type: typeOf(name) }), name);
+      if (large) progress.finish(`Downloaded ${name}`);
     } catch (e) {
-      toast(e.message, 6000);
+      if (large) { progress.error(e.message); progress.finish('Download failed', { keepOpen: true }); }
+      else toast(e.message, 6000);
     }
   }
 
@@ -791,7 +922,7 @@
       for (const f of files) {
         progress.update(got / (total || 1), `${entries.length}/${files.length} · ${f.path}`);
         try {
-          const blob = await state.storage.download(f.sha);
+          const blob = await state.storage.downloadEntry(f);
           entries.push({ name: f.path.startsWith(strip) ? f.path.slice(strip.length) : f.path, bytes: new Uint8Array(await blob.arrayBuffer()) });
         } catch (e) {
           progress.error(`${f.path}: ${e.message}`);
@@ -823,12 +954,12 @@
         el('p', { class: 'muted', textContent: 'No preview for this file type. Use Download to save it.' })));
       return;
     }
-    if (item.size > 60 * 1024 * 1024 && !type.startsWith('video/')) {
+    if (item.size > (type.startsWith('video/') || type.startsWith('audio/') ? 500 : 60) * 1024 * 1024) {
       ui.previewBody.replaceChildren(el('div', { class: 'no-preview muted', textContent: 'This file is large; use Download instead.' }));
       return;
     }
     try {
-      const blob = new Blob([await state.storage.download(item.sha)], { type });
+      const blob = new Blob([await state.storage.downloadEntry(item)], { type });
       if (previewItem !== item) return; // the user opened something else meanwhile
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       previewUrl = URL.createObjectURL(blob);
@@ -870,8 +1001,7 @@
       if (state.files.some((f) => f.path.startsWith(path))) throw new Error('A folder with that name already exists.');
       const sha = await state.storage.createBlob(new Blob([]));
       const change = { path: path + KEEP, sha, size: 0 };
-      await state.storage.commit([change], `Create folder ${path}`);
-      applyLocal([change]);
+      await save([change], `Create folder ${path}`);
       render();
       toast(`Created ${baseName(path)}`);
     });
@@ -886,7 +1016,7 @@
       const to = newPrefix + f.path.slice(oldPrefix.length);
       if (to === f.path) continue;
       if (existing.has(to) && !moving.has(to)) throw new Error(`"${to}" already exists.`);
-      changes.push({ path: to, sha: f.sha, size: f.size });
+      changes.push({ path: to, sha: f.sha, size: f.size, big: f.big, parts: f.parts });
     }
     const targets = new Set(changes.map((c) => c.path));
     for (const f of files) if (!targets.has(f.path)) changes.push({ path: f.path, sha: null });
@@ -913,8 +1043,7 @@
         changes = moveChanges([item], item.path, target);
       }
       if (!changes.length) return;
-      await state.storage.commit(changes, `Move ${current} → ${target}`);
-      applyLocal(changes);
+      await save(changes, `Move ${current} → ${target}`);
       state.selected.clear();
       render();
       toast('Saved');
@@ -942,8 +1071,7 @@
         }
       }
       if (!changes.length) return;
-      await state.storage.commit(changes, `Move ${state.selected.size} item(s) to /${dest}`);
-      applyLocal(changes);
+      await save(changes, `Move ${state.selected.size} item(s) to /${dest}`);
       state.selected.clear();
       render();
       toast('Moved');
@@ -972,8 +1100,7 @@
         const sha = await state.storage.createBlob(new Blob([]));
         changes.push({ path: state.cwd + KEEP, sha, size: 0 });
       }
-      await state.storage.commit(changes, `Delete ${files.length} file${files.length === 1 ? '' : 's'}`);
-      applyLocal(changes);
+      await save(changes, `Delete ${files.length} file${files.length === 1 ? '' : 's'}`);
       state.selected.clear();
       render();
       toast('Deleted');
